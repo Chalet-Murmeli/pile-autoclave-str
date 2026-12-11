@@ -62,6 +62,8 @@ class KettleReconcileReport:
     parity: ParityAuditRecord
     rack_drifts: tuple[RackDriftMetric, ...]
     flags: tuple[dict[str, Any], ...]
+    pinned_calib_version: int = 1
+    calibration_switch: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -84,6 +86,9 @@ class ReconcileOverview:
     max_parity_diff: float
     recent_snapshots: tuple[dict[str, Any], ...]
     recent_flags: tuple[dict[str, Any], ...]
+    active_calib_version: int = 1
+    active_calib_offset_rpm: float = 0.0
+    calib_switch_state: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

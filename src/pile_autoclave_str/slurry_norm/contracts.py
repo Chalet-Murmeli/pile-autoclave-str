@@ -93,3 +93,5 @@ class NormalizedRackBatch:
     revision_token: str
     vectors: tuple[NormFeatureVector, ...]
     audit: SlurryNormAudit
+    calib_version: int = 1
+    calib_revision_token: str = ""

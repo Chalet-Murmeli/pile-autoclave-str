@@ -32,6 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fault = sub.add_parser("fault-replay", help="Replay lock conflicts, kettle holds, and rollback isolation")
     p_fault.add_argument("--db-path", default=None, help="Optional SQLite file path for replay")
 
+    p_calib = sub.add_parser(
+        "calib-replay",
+        help="Replay common-mode encoder bias parity and hysteresis calibration switch lifecycle",
+    )
+    p_calib.add_argument("--kettles", type=int, default=12, help="Kettle count for the bounded-memory bench")
+
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP API server")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=18488, help="Bind port (default: 18488)")
@@ -96,6 +102,20 @@ def run_fault_replay(db_path: str | None = None) -> dict[str, object]:
     }
 
 
+def run_calib_replay(kettles: int = 12) -> dict[str, object]:
+    """Execute common-mode bias parity, hysteresis switch lifecycle, and bounded-memory bench."""
+    harness = PileVerificationHarness(seed=1109)
+    lifecycle = harness.run_calibration_lifecycle()
+    bias_parity = harness.run_common_mode_bias_parity()
+    bench = harness.run_multi_kettle_calib_bench(kettle_count=kettles)
+    return {
+        "command": "calib-replay",
+        "calibration_lifecycle": lifecycle.to_dict(),
+        "common_mode_bias_parity": bias_parity,
+        "multi_kettle_bench": bench.to_dict(),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for `python3 -m pile_autoclave_str.cli`."""
     parser = build_parser()
@@ -118,6 +138,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         passed = bool(payload["result"]["all_passed"])  # type: ignore[index]
         return 0 if passed else 1
+
+    if args.command == "calib-replay":
+        payload = run_calib_replay(kettles=args.kettles)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        lifecycle_ok = bool(payload["calibration_lifecycle"]["all_passed"])  # type: ignore[index]
+        parity_ok = bool(payload["common_mode_bias_parity"]["all_exact"])  # type: ignore[index]
+        bench_ok = bool(payload["multi_kettle_bench"]["bounded_ok"])  # type: ignore[index]
+        return 0 if (lifecycle_ok and parity_ok and bench_ok) else 1
 
     if args.command == "serve":
         server = create_http_server(host=args.host, port=args.port, db_path=args.db_path)

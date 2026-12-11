@@ -102,6 +102,51 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(c_rb, 200)
         self.assertEqual(rb_resp["rolled_back_to"], 1)
         self.assertEqual(rb_resp["quarantined_versions"], [2])
+        self.assertIsNotNone(rb_resp["calibration_rollback"])
+        self.assertEqual(rb_resp["calibration_rollback"]["restored_calib_version"], 1)
+
+    def test_dispatch_calibration_endpoints_and_independent_calib_rollback(self) -> None:
+        # Trigger a real calibration switch through persistent biased kettles.
+        cutoff_ts = 1760004000
+        for idx in range(4):
+            samples = self.harness.generate_synthetic_kettle(
+                pile_count=20, empty_count=1, future_count=1, condensation_count=0,
+                sentinel_count=0, cutoff_ts=cutoff_ts, rpm_offset=170.0, seed=7100 + idx,
+            )
+            body = json.dumps(
+                {
+                    "commit_key": f"API-CALIB-{idx}",
+                    "kettle_id": "AC-01",
+                    "cutoff_ts": cutoff_ts,
+                    "records": [s.to_dict() for s in samples],
+                }
+            ).encode("utf-8")
+            code, resp = self.app.dispatch("POST", "/api/pile/kettles", body)
+            self.assertEqual(code, 200)
+            self.assertIn("calibration_switch", resp)
+
+        code_l, listed = self.app.dispatch("GET", "/api/pile/calibrations")
+        self.assertEqual(code_l, 200)
+        self.assertGreaterEqual(listed["active_calib_version"], 2)
+        self.assertIn("switch_state", listed)
+        self.assertGreater(len(listed["calibrations"]), 1)
+
+        code_h, health = self.app.dispatch("GET", "/healthz")
+        self.assertEqual(code_h, 200)
+        self.assertEqual(health["active_calib_version"], listed["active_calib_version"])
+
+        rb_body = json.dumps({"target_calib_version": 1, "reason": "api_calib"}).encode("utf-8")
+        code_rb, rb_resp = self.app.dispatch("POST", "/api/pile/calibration-rollback", rb_body)
+        self.assertEqual(code_rb, 200)
+        self.assertEqual(rb_resp["restored_calib_version"], 1)
+        self.assertEqual(self.app.store.get_active_calibration().active_offset, 0.0)
+
+    def test_dispatch_reconcile_overview_exposes_calibration_state(self) -> None:
+        code, overview = self.app.dispatch("GET", "/api/pile/reconcile")
+        self.assertEqual(code, 200)
+        self.assertEqual(overview["active_calib_version"], 1)
+        self.assertEqual(overview["active_calib_offset_rpm"], 0.0)
+        self.assertIn("calib_switch_state", overview)
 
     def test_ephemeral_port_http_server_smoke(self) -> None:
         server = create_http_server(host="127.0.0.1", port=0, db_path=":memory:")
@@ -143,6 +188,17 @@ class TestCliAndHttpApi(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertTrue(out["result"]["bounded_ok"])
         self.assertEqual(out["result"]["valid_processed"], 240)
+
+    def test_cli_calib_replay_exits_zero(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["calib-replay", "--kettles", "8"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["calibration_lifecycle"]["all_passed"])
+        self.assertTrue(out["common_mode_bias_parity"]["all_exact"])
+        self.assertTrue(out["multi_kettle_bench"]["bounded_ok"])
+        self.assertTrue(out["multi_kettle_bench"]["planner_state_size_ok"])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,33 @@ class TestPileFuzz(unittest.TestCase):
         self.assertIn("fault_replay", as_dict)
         self.assertIn("memory_bench", as_dict)
 
+    def test_common_mode_bias_parity_matches_unbiased_full_kettle(self) -> None:
+        result = self.harness.run_common_mode_bias_parity(rpm_offset=120.0)
+        self.assertTrue(result["all_exact"])
+        self.assertTrue(result["micro_digest_match"])
+        self.assertTrue(result["shuffled_digest_match"])
+        self.assertEqual(result["micro_max_grad_diff"], 0.0)
+        self.assertEqual(result["shuffled_max_grad_diff"], 0.0)
+        self.assertTrue(result["micro_weight_bit_exact"])
+        self.assertTrue(result["shuffled_weight_bit_exact"])
+
+    def test_calibration_lifecycle_spike_immune_and_rollback_restores(self) -> None:
+        result = self.harness.run_calibration_lifecycle()
+        self.assertTrue(result.all_passed)
+        self.assertTrue(result.single_spike_did_not_switch)
+        self.assertTrue(result.persistent_drift_triggered_switch)
+        self.assertGreaterEqual(result.switched_calib_version, 2)
+        self.assertEqual(result.rollback_restored_calib_version, 1)
+        self.assertEqual(result.rollback_restored_offset_rpm, 0.0)
+        self.assertTrue(result.same_kettle_calib_uniform)
+
+    def test_multi_kettle_calib_bench_bounded_and_linear(self) -> None:
+        result = self.harness.run_multi_kettle_calib_bench(kettle_count=10, piles_per_kettle=24)
+        self.assertTrue(result.bounded_ok)
+        self.assertTrue(result.planner_state_size_ok)
+        self.assertGreater(result.kettles_per_sec, 0.0)
+        self.assertEqual(result.total_valid_piles, 10 * 24)
+
     def test_synthetic_generator_injects_controlled_anomalies_and_empty_racks(self) -> None:
         cutoff_ts = 1760004000
         records = self.harness.generate_synthetic_kettle(

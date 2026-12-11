@@ -17,11 +17,13 @@ from .yard_ckpt.service import YardCheckpointStore
 
 
 ROUTES_CATALOG: tuple[dict[str, str], ...] = (
-    {"method": "GET", "path": "/healthz", "description": "Service liveness and active curing curve version"},
+    {"method": "GET", "path": "/healthz", "description": "Service liveness and active curing curve/calibration versions"},
     {"method": "GET", "path": "/routes", "description": "List available HTTP endpoints"},
     {"method": "POST", "path": "/api/pile/kettles", "description": "Submit kettle micro-batch records for reconciliation and commit"},
     {"method": "GET", "path": "/api/pile/curves", "description": "List autoclave curing curve versions and statuses"},
-    {"method": "POST", "path": "/api/pile/rollback", "description": "Atomically roll back active curve and quarantine newer versions"},
+    {"method": "GET", "path": "/api/pile/calibrations", "description": "List encoder gauge calibration versions and hysteresis switch state"},
+    {"method": "POST", "path": "/api/pile/rollback", "description": "Atomically roll back active curve, restore bound calibration, quarantine newer versions"},
+    {"method": "POST", "path": "/api/pile/calibration-rollback", "description": "Roll back the encoder gauge calibration independently and quarantine newer calibrations"},
     {"method": "GET", "path": "/api/pile/reconcile", "description": "Retrieve recent MPa reconciliation snapshots and flagged racks"},
 )
 
@@ -63,6 +65,8 @@ class PileHttpApplication:
                 return int(HTTPStatus.OK), {"routes": list(ROUTES_CATALOG)}
             if verb == "GET" and path == "/api/pile/curves":
                 return self._handle_list_curves(query)
+            if verb == "GET" and path == "/api/pile/calibrations":
+                return self._handle_list_calibrations(query)
             if verb == "GET" and path == "/api/pile/reconcile":
                 return self._handle_reconcile_overview(query)
             if verb == "POST" and path == "/api/pile/kettles":
@@ -71,6 +75,9 @@ class PileHttpApplication:
             if verb == "POST" and path == "/api/pile/rollback":
                 payload = self._decode_json_body(body_bytes)
                 return self._handle_rollback(payload)
+            if verb == "POST" and path == "/api/pile/calibration-rollback":
+                payload = self._decode_json_body(body_bytes)
+                return self._handle_calibration_rollback(payload)
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "path": path, "method": verb}
         except (ValueError, KeyError, TypeError, RackValidationError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "detail": str(exc)}
@@ -89,14 +96,18 @@ class PileHttpApplication:
 
     def _handle_healthz(self) -> tuple[int, dict[str, Any]]:
         active = self._store.get_active_curve()
+        active_calib = self._store.get_active_calibration()
         stats = self._store.get_stats()
         return int(HTTPStatus.OK), {
             "status": "ok",
             "service": "pile_autoclave_str",
             "active_curve_version": active.version,
             "revision_token": active.revision_token,
+            "active_calib_version": active_calib.calib_version,
+            "active_calib_offset_rpm": active_calib.active_offset,
             "snapshot_count": stats.snapshot_count,
             "quarantined_curves": stats.quarantined_curves,
+            "quarantined_calibrations": stats.quarantined_calibrations,
         }
 
     def _handle_list_curves(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
@@ -108,6 +119,20 @@ class PileHttpApplication:
             "active_version": active.version,
             "count": len(curves),
             "curves": [c.to_dict() for c in curves],
+        }
+
+    def _handle_list_calibrations(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        raw_flag = (query.get("include_quarantined") or ["true"])[0].strip().lower()
+        include_q = raw_flag not in {"0", "false", "no"}
+        calibrations = self._store.list_calibration_versions(include_quarantined=include_q)
+        active = self._store.get_active_calibration()
+        switch_state = self._store.get_calib_switch_state()
+        return int(HTTPStatus.OK), {
+            "active_calib_version": active.calib_version,
+            "active_offset_rpm": active.active_offset,
+            "switch_state": switch_state.to_dict(),
+            "count": len(calibrations),
+            "calibrations": [c.to_dict() for c in calibrations],
         }
 
     def _handle_reconcile_overview(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
@@ -156,7 +181,18 @@ class PileHttpApplication:
             "quarantined_versions": list(receipt.quarantined_versions),
             "active_revision_token": receipt.active_revision_token,
             "reason": receipt.reason,
+            "calibration_rollback": (
+                receipt.calib_rollback.to_dict() if receipt.calib_rollback is not None else None
+            ),
         }
+
+    def _handle_calibration_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if "target_calib_version" not in payload:
+            raise ValueError("target_calib_version is required")
+        target = int(payload["target_calib_version"])
+        reason = str(payload.get("reason", "api_calib_rollback")).strip() or "api_calib_rollback"
+        receipt = self._store.rollback_calibration_to(target_calib_version=target, reason=reason)
+        return int(HTTPStatus.OK), receipt.to_dict()
 
 
 class PileThreadingServer(ThreadingHTTPServer):

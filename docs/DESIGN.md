@@ -13,14 +13,16 @@
 
 ## 2. 模块拓扑与依赖边界
 
-系统划分为 8 个物理独立的子包，严格遵循单向无环依赖图（DAG）：
+系统划分为 9 个物理独立的子包，严格遵循单向无环依赖图（DAG）：
 
 ```text
 rack_intake ─────────┐
                      ├──► slurry_norm ──► kettle_merge ──► cure_weights
-yard_ckpt ───────────┤                                          │
-    ▲                │                                          ▼
-    │                └──────────────────────────────────► steam_judge
+yard_ckpt ───────────┤        ▲                               │
+    ▲                │        │ feature_offsets               ▼
+    │                └────────┴─────────────────────────► steam_judge
+    │                          │
+    │                     gauge_calib（共模偏置检测 + 迟滞换标，读取 yard_ckpt 标定版本）
     │                                                           │
     └──────────────────── mpa_reconcile ◄───────────────────────┘
                                 ▲
@@ -28,7 +30,7 @@ yard_ckpt ───────────┤                                  
                             pile_fuzz
 ```
 
-跨子包仅允许导入对方公开的 `contracts`、`service` 或 `__init__` 符号，禁止访问任何内部辅助实现。
+跨子包仅允许导入对方公开的 `contracts`、`service` 或 `__init__` 符号，禁止访问任何内部辅助实现。`gauge_calib` 只依赖 `rack_intake` 的特征契约与 `yard_ckpt` 的标定/状态契约，不反向依赖归约或对账模块。
 
 ## 3. 确定性归约与数值精度策略
 
@@ -53,6 +55,29 @@ yard_ckpt ───────────┤                                  
 - `flagged_racks`：记录冷凝积水、仪表哨兵或严重欠养护架位的降权与隔离审计记录。
 
 所有写操作在 `BEGIN IMMEDIATE` 事务中执行。当 `rollback_to_version` 触发时，高于目标版本的曲线全部被标记为 `quarantined` 且不可再被查询为激活版本，从而彻底阻断异常参数回流。
+
+## 4b. 编码器共模偏置标定与迟滞换标
+
+### 4b.1 问题建模
+收料时编码器读数一齐偏高（加性共模偏移），但管桩之间的相对转速差异不变，因此不同转速档位的早强几乎一致。`gauge_calib.EncoderBiasDetector` 对整釜全部有效、非哨兵转速读数取稳健中位数，估计相对当前标定基准（`reference_center + active_offset`）的残余共模偏置。中位数只依赖读数多重集，与微批切分边界和到达顺序无关，因此不破坏第 3 节的五模式数值等价。
+
+### 4b.2 整釜单标定钉版，禁止同釜混口径
+`mpa_reconcile` 在整釜处理开始时一次性读取激活标定版本，并把该版本的 `active_offset` 作为 `feature_offsets` 透传给该釜的**每一个**归一化微批（`NormalizedRackBatch.calib_version/calib_revision_token` 全程一致）。换标发生在釜与釜之间的事务边界：`commit_kettle_update` 校验绑定标定仍为 `active`，否则抛 `OptimisticLockConflict`，从持久层杜绝同釜混用两种口径。
+
+### 4b.3 系统主导的迟滞换标（防突跳、防迟换）
+`CalibrationSwitchPlanner` 维护单行 O(1) 滚动状态（连续釜计数 + 累计平均偏移）：
+1. 有效桩数不足 → `INSUFFICIENT_EVIDENCE`，保持标定；
+2. 偏移在死区（`bias_floor_rpm`）内 → `WITHIN_DEAD_ZONE`，清零待确认计数；
+3. 单釜突跳但未连续 → `PENDING_PERSISTENT_DRIFT`，只记录证据、**不换标**，避免扰乱后续各釜；
+4. 连续 `confirm_kettles` 釜同向越阈（恒工艺零展宽同样计入）→ `PERSISTENT_BIAS_REBASE`，以累计平均偏移重基 `active_offset`，旧标定置 `superseded`，解决持续偏移下的早强失真。
+
+换标决策（原因码、文字说明、偏置证据、前后版本）写入对账报告、提交日志 payload 与标定版本 `evidence_json`。
+
+### 4b.4 回滚联动恢复对应标定
+每条曲线版本与每个强度快照都绑定 `calib_version`。曲线回滚在同一事务内调用内部标定回滚：恢复目标曲线绑定的标定为 `active`、隔离所有更新标定并清零迟滞状态；回滚后新釜的对账与快照重新使用恢复后的标定口径。也可通过 `POST /api/pile/calibration-rollback` 仅回滚标定。
+
+### 4b.5 有界资源保证
+检测器单釜 O(n) 时间、O(1) 额外空间；迟滞策略状态是固定四字段记录（`sys.getsizeof` 与釜数无关）。`pile_fuzz.run_multi_kettle_calib_bench` 实测 4→32 釜时单釜墙钟时间保持恒定、滚动状态字节数不变。
 
 ## 5. 二期演进预留接缝
 

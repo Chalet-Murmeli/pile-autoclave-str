@@ -46,6 +46,25 @@
 - `revision_token TEXT NOT NULL`
 - `parent_version INTEGER`
 - `created_ts INTEGER NOT NULL`
+- `calib_version INTEGER NOT NULL DEFAULT 1`（该曲线版本钉死绑定的编码器标定版本）
+
+### 3.1b `gauge_calibration_versions`（编码器共模偏置标定版本）
+- `calib_version INTEGER PRIMARY KEY`
+- `status TEXT NOT NULL CHECK(status IN ('active', 'superseded', 'quarantined'))`
+- `gauge_dimension TEXT NOT NULL`（当前固定为 `centrifuge_rpm`）
+- `reference_center REAL NOT NULL`（标定基准中心，换标时保持不变）
+- `active_offset REAL NOT NULL`（当前生效的共模偏移校正量，归一化前从原始读数扣除）
+- `revision_token TEXT NOT NULL`
+- `parent_version INTEGER`
+- `evidence_json TEXT NOT NULL`（触发换标的釜号、原因码、偏置证据与文字说明）
+- `created_ts INTEGER NOT NULL`
+
+### 3.1c `calib_switch_state`（迟滞换标 O(1) 滚动状态，单行 `state_id=1`）
+- `state_id INTEGER PRIMARY KEY CHECK(state_id = 1)`
+- `pending_consecutive_kettles INTEGER NOT NULL`（同向越阈连续釜计数）
+- `pending_mean_shift_rpm REAL NOT NULL`（累计同向平均偏移）
+- `last_evidence_kettle TEXT NOT NULL`
+- `updated_ts INTEGER NOT NULL`
 
 ### 3.2 `strength_snapshots`
 - `snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT`
@@ -62,6 +81,7 @@
 - `parity_max_diff REAL NOT NULL`
 - `batch_digest TEXT NOT NULL`
 - `created_ts INTEGER NOT NULL`
+- `calib_version INTEGER NOT NULL DEFAULT 1`（该快照归算时钉死的标定版本）
 
 ### 3.3 `kettle_commit_log`
 - `commit_key TEXT PRIMARY KEY`
@@ -99,11 +119,18 @@
   "records": [ { "...PileRackSample..." } ]
 }
 ```
-响应字段包含 `status`（`committed` / `idempotent_replay` / `held`）、`curve_version`、`revision_token`、`valid_pile_count`、`empty_rack_count`、`quarantined_count`、`rmse_mpa`、`parity_max_diff`、`flags`。
+响应字段包含 `status`（`committed` / `idempotent_replay` / `held`）、`curve_version`、`revision_token`、`valid_pile_count`、`empty_rack_count`、`quarantined_count`、`rmse_mpa`、`parity_max_diff`、`flags`，以及标定字段 `pinned_calib_version` 与 `calibration_switch`（含 `reason_code`、`explanation`、`switch_applied`、偏置证据与换标前后标定版本）。
 
 ### `POST /api/pile/rollback`
 请求体：`{"target_version": 1, "reason": "condensation_drift"}`
-响应字段包含 `rolled_back_to`、`quarantined_versions`、`active_revision_token`。
+响应字段包含 `rolled_back_to`、`quarantined_versions`、`active_revision_token` 与嵌套 `calibration_rollback`（恢复该曲线绑定的标定版本、隔离更新标定并清零迟滞状态）。
+
+### `GET /api/pile/calibrations`
+查询参数 `include_quarantined`（默认 true）。响应含 `active_calib_version`、`active_offset_rpm`、单行 `switch_state` 与全部标定版本（含证据 JSON）。
+
+### `POST /api/pile/calibration-rollback`
+请求体：`{"target_calib_version": 1, "reason": "encoder_rebase"}`
+独立回滚编码器标定：高于目标版本的标定全部 `quarantined`，目标版本重新激活并清零迟滞计数。
 
 ## 5. CLI 命令契约
 
@@ -112,4 +139,5 @@
 | `demo` | `--db-path`（可选，默认内存库） | `0` 成功输出 JSON 摘要 |
 | `bench` | `--items N`（默认 600） `--batches B`（默认 30） | `0` 输出吞吐与 `tracemalloc` 峰值 |
 | `fault-replay` | `--db-path`（可选，默认临时目录） | `0` 验证并发锁、回滚隔离与幂等重放全部通过 |
+| `calib-replay` | `--kettles N`（默认 12） | `0` 验证共模偏置五模式比特等价、迟滞换标生命周期（单突跳不换/持续漂移换/回滚恢复）与多釜有界内存基准全部通过 |
 | `serve` | `--host`（默认 `127.0.0.1`） `--port`（默认 `18488`） `--db-path` | 常驻监听直至中断信号 |

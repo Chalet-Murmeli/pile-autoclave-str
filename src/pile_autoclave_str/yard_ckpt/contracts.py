@@ -15,6 +15,52 @@ class IdempotencyConflictError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class GaugeCalibrationVersion:
+    """Versioned encoder gauge calibration (common-mode rpm offset) pinned in SQLite WAL."""
+
+    calib_version: int
+    status: str
+    gauge_dimension: str
+    reference_center: float
+    active_offset: float
+    revision_token: str
+    parent_version: int | None
+    evidence: dict[str, Any]
+    created_ts: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CalibrationSwitchState:
+    """Bounded O(1) rolling hysteresis state for the system-driven calibration switch."""
+
+    pending_consecutive_kettles: int
+    pending_mean_shift_rpm: float
+    last_evidence_kettle: str
+    updated_ts: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CalibrationRollbackReceipt:
+    """Result of restoring the gauge calibration bound to a rolled-back curve version."""
+
+    restored_calib_version: int
+    quarantined_calib_versions: tuple[int, ...]
+    active_revision_token: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["quarantined_calib_versions"] = list(self.quarantined_calib_versions)
+        return data
+
+
+@dataclass(frozen=True)
 class AutoclaveCurveVersion:
     """Versioned autoclave curing strength regression curve pinned in SQLite WAL."""
 
@@ -30,6 +76,7 @@ class AutoclaveCurveVersion:
     revision_token: str
     parent_version: int | None
     created_ts: int
+    calib_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -56,6 +103,7 @@ class StrengthSnapshot:
     parity_max_diff: float
     batch_digest: str
     created_ts: int
+    calib_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,6 +151,7 @@ class RollbackReceipt:
     quarantined_versions: tuple[int, ...]
     active_revision_token: str
     reason: str
+    calib_rollback: CalibrationRollbackReceipt | None = None
 
 
 @dataclass(frozen=True)
@@ -115,3 +164,6 @@ class CheckpointStats:
     snapshot_count: int
     commit_log_count: int
     flagged_rack_count: int
+    active_calib_version: int = 1
+    total_calibrations: int = 1
+    quarantined_calibrations: int = 0

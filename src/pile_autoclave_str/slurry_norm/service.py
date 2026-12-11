@@ -71,15 +71,31 @@ class SlurryNormalizer:
         variance = max(0.0, math.fsum((d - mean_delta) ** 2 for d in shifted) / count)
         return anchor + mean_delta, variance
 
-    def fit_scale_profile(self, samples: Sequence[PileRackSample], curve_version: int = 0) -> SlurryScaleProfile:
-        """Fit order-invariant, empty-excluded, sentinel-isolated shift-invariant scale stats."""
+    def fit_scale_profile(
+        self,
+        samples: Sequence[PileRackSample],
+        curve_version: int = 0,
+        feature_offsets: Sequence[float] | None = None,
+    ) -> SlurryScaleProfile:
+        """Fit order-invariant, empty-excluded, sentinel-isolated shift-invariant scale stats.
+
+        ``feature_offsets`` carries pinned gauge calibration offsets (e.g. the
+        common-mode encoder bias). They are subtracted before statistics are
+        estimated, so a uniformly high encoder reading produces the same profile
+        as an unbiased one while relative rpm differences are preserved.
+        """
         active = sorted((rec for rec in samples if not rec.effective_empty), key=lambda r: r.canonical_key)
         centers, scales, variances, zero_flags = [], [], [], []
         std_floor = math.sqrt(self._variance_floor)
+        offsets = (
+            tuple(float(v) for v in feature_offsets)
+            if feature_offsets is not None
+            else (0.0,) * len(FEATURE_NAMES)
+        )
 
         for dim_idx, feat_name in enumerate(FEATURE_NAMES):
             clean = [
-                rec.raw_feature_tuple()[dim_idx]
+                rec.raw_feature_tuple()[dim_idx] - offsets[dim_idx]
                 for rec in active
                 if not self.is_sentinel_value(feat_name, rec.raw_feature_tuple()[dim_idx])
             ]
@@ -108,6 +124,7 @@ class SlurryNormalizer:
         centers: Sequence[float],
         scales: Sequence[float],
         zero_variance_dims: Sequence[bool] | None = None,
+        feature_offsets: Sequence[float] | None = None,
     ) -> NormFeatureVector:
         """Project a single rack record using fixed centers/scales with zero-variance guard."""
         dim_count = len(FEATURE_NAMES)
@@ -120,6 +137,11 @@ class SlurryNormalizer:
             )
 
         raw_vals = sample.raw_feature_tuple()
+        offsets = (
+            tuple(float(v) for v in feature_offsets)
+            if feature_offsets is not None
+            else (0.0,) * dim_count
+        )
         norm_coords: list[float] = []
         sentinel_hits: list[str] = []
         std_floor = math.sqrt(self._variance_floor)
@@ -135,7 +157,8 @@ class SlurryNormalizer:
             if is_zero or not math.isfinite(scale_v) or abs(scale_v) <= std_floor:
                 norm_coords.append(0.0)
                 continue
-            z_val = (raw_v - float(centers[idx])) / scale_v
+            calibrated_v = raw_v - offsets[idx]
+            z_val = (calibrated_v - float(centers[idx])) / scale_v
             z_val = max(-self._clip_z, min(self._clip_z, z_val))
             norm_coords.append(z_val)
 
@@ -151,6 +174,9 @@ class SlurryNormalizer:
         batch: RackMicroBatch,
         curve: AutoclaveCurveVersion | None = None,
         scale_profile: SlurryScaleProfile | None = None,
+        feature_offsets: Sequence[float] | None = None,
+        calib_version: int | None = None,
+        calib_revision_token: str = "",
     ) -> NormalizedRackBatch:
         """Normalize an entire micro-batch using a pinned curve or fitted scale profile."""
         pinned = self.resolve_pinned_curve(curve) if scale_profile is None else curve
@@ -165,11 +191,18 @@ class SlurryNormalizer:
             centers, scales = pinned.feature_centers, pinned.feature_scales
             zero_flags = tuple(abs(s) <= std_floor for s in scales)
             ver, rev_token = pinned.version, pinned.revision_token
+        offsets = (
+            tuple(float(v) for v in feature_offsets)
+            if feature_offsets is not None
+            else (0.0,) * len(FEATURE_NAMES)
+        )
+        bound_calib = int(calib_version) if calib_version is not None else getattr(pinned, "calib_version", 1)
+        bound_calib_token = calib_revision_token or "legacy-unversioned"
 
         vectors: list[NormFeatureVector] = []
         active_count = empty_count = sentinel_records = sentinel_field_hits = 0
         for sample in batch.samples:
-            vec = self.normalize_sample(sample, centers, scales, zero_flags)
+            vec = self.normalize_sample(sample, centers, scales, zero_flags, feature_offsets=offsets)
             vectors.append(vec)
             if vec.is_active:
                 active_count += 1
@@ -183,4 +216,7 @@ class SlurryNormalizer:
             ver, active_count, empty_count, sentinel_records,
             sentinel_field_hits, sum(1 for flag in zero_flags if flag),
         )
-        return NormalizedRackBatch(batch.batch_index, batch.shard_id, ver, rev_token, tuple(vectors), audit)
+        return NormalizedRackBatch(
+            batch.batch_index, batch.shard_id, ver, rev_token, tuple(vectors), audit,
+            bound_calib, bound_calib_token,
+        )

@@ -8,14 +8,25 @@ from typing import Iterable, Mapping, Sequence
 
 from ..cure_weights.contracts import DecayScheduleConfig
 from ..cure_weights.service import CureWeightOptimizer
+from ..gauge_calib.contracts import (
+    CalibrationSwitchDecision,
+    CalibrationSwitchPolicy,
+    EncoderBiasRule,
+)
+from ..gauge_calib.service import CalibrationSwitchPlanner, EncoderBiasDetector
 from ..kettle_merge.service import DeterministicKettleReducer
-from ..rack_intake.contracts import IntakeFilterPolicy, PileRackSample
+from ..rack_intake.contracts import FEATURE_NAMES, IntakeFilterPolicy, PileRackSample
 from ..rack_intake.service import RackIntakePipeline
 from ..slurry_norm.contracts import NormFeatureVector
 from ..slurry_norm.service import SlurryNormalizer
 from ..steam_judge.contracts import RackAnomalyFlag, SafetyGatePolicy
 from ..steam_judge.service import SteamQualityJudge
-from ..yard_ckpt.contracts import FlaggedRackRecord, StrengthSnapshot
+from ..yard_ckpt.contracts import (
+    CalibrationSwitchState,
+    FlaggedRackRecord,
+    GaugeCalibrationVersion,
+    StrengthSnapshot,
+)
 from ..yard_ckpt.service import YardCheckpointStore
 from .contracts import (
     KettleReconcileReport,
@@ -36,6 +47,8 @@ class MpaReconciliationService:
         reducer: DeterministicKettleReducer | None = None,
         optimizer: CureWeightOptimizer | None = None,
         judge: SteamQualityJudge | None = None,
+        bias_detector: EncoderBiasDetector | None = None,
+        switch_planner: CalibrationSwitchPlanner | None = None,
     ) -> None:
         self._store = checkpoint_store
         self._intake = intake_pipeline or RackIntakePipeline()
@@ -43,6 +56,11 @@ class MpaReconciliationService:
         self._reducer = reducer or DeterministicKettleReducer()
         self._optimizer = optimizer or CureWeightOptimizer(DecayScheduleConfig())
         self._judge = judge or SteamQualityJudge(SafetyGatePolicy())
+        self._detector = bias_detector or EncoderBiasDetector(
+            EncoderBiasRule(),
+            sentinel_predicate=self._normalizer.is_sentinel_value,
+        )
+        self._planner = switch_planner or CalibrationSwitchPlanner(CalibrationSwitchPolicy())
 
     @property
     def store(self) -> YardCheckpointStore:
@@ -102,7 +120,30 @@ class MpaReconciliationService:
         batches, receipt = self._intake.ingest_and_slice(records, policy=policy)
         pinned = self._store.get_active_curve()
 
-        norm_batches = [self._normalizer.normalize_batch(b, curve=pinned) for b in batches]
+        # Pin one gauge calibration for the whole kettle: concurrent calibration
+        # switches must never mix calibers across micro-batches of the same kettle.
+        pinned_calib = self._store.get_active_calibration()
+        feature_offsets = [0.0] * len(FEATURE_NAMES)
+        rpm_dim = FEATURE_NAMES.index(self._detector.rule.gauge_dimension)
+        feature_offsets[rpm_dim] = pinned_calib.active_offset
+
+        # Common-mode encoder bias is measured once over the full kettle, so the
+        # decision (and any offset) is independent of batching boundaries/order.
+        accepted_samples = [sample for batch in batches for sample in batch.samples]
+        evidence = self._detector.measure_common_mode_bias(
+            accepted_samples, pinned_calib, kettle_id=kettle_id,
+        )
+        prior_switch_state = self._store.get_calib_switch_state()
+        switch_decision = self._planner.decide(evidence, prior_switch_state)
+
+        norm_batches = [
+            self._normalizer.normalize_batch(
+                b, curve=pinned, feature_offsets=feature_offsets,
+                calib_version=pinned_calib.calib_version,
+                calib_revision_token=pinned_calib.revision_token,
+            )
+            for b in batches
+        ]
         all_vectors = [vec for nb in norm_batches for vec in nb.vectors]
         screening = self._judge.screen_racks(all_vectors, pinned)
 
@@ -150,6 +191,9 @@ class MpaReconciliationService:
             "post_commit_rmse_mpa": round(post_eval.rmse_mpa, 6),
             "gate_action": "APPROVE" if approved else "HOLD",
             "parity": parity_audit.to_dict(),
+            "pinned_calib_version": pinned_calib.calib_version,
+            "pinned_calib_offset_rpm": pinned_calib.active_offset,
+            "calibration_switch": switch_decision.to_dict(),
         }
 
         if approved:
@@ -157,7 +201,7 @@ class MpaReconciliationService:
                 commit_key, pinned.version + 1, kettle_id, merged_micro.valid_count, merged_micro.empty_count,
                 screening.quarantined_count, merged_micro.mean_pred_mpa, merged_micro.mean_obs_mpa,
                 post_eval.rmse_mpa, merged_micro.max_abs_residual_mpa, parity_audit.max_grad_diff,
-                receipt.batch_digest, now_ts,
+                receipt.batch_digest, now_ts, pinned_calib.calib_version,
             )
             entry = self._store.commit_kettle_update(
                 commit_key=commit_key, kettle_id=kettle_id, batch_digest=receipt.batch_digest,
@@ -166,8 +210,13 @@ class MpaReconciliationService:
                 new_weights=proposal.new_weights, new_bias_mpa=proposal.new_bias_mpa,
                 new_step_index=proposal.next_step_index, snapshot=snap,
                 flagged_racks=db_flags, payload=summary_payload,
+                calib_version=pinned_calib.calib_version,
             )
             final_status = "idempotent_replay" if entry.was_replay else "committed"
+            if not entry.was_replay:
+                self._advance_calibration_state(
+                    switch_decision, pinned_calib, commit_key=commit_key, kettle_id=kettle_id, now_ts=now_ts,
+                )
         else:
             entry = self._store.record_held_kettle(
                 commit_key=commit_key, kettle_id=kettle_id, batch_digest=receipt.batch_digest,
@@ -175,7 +224,12 @@ class MpaReconciliationService:
                 flagged_racks=db_flags, payload=summary_payload,
             )
             final_status = "idempotent_replay" if entry.was_replay else "held"
+            if not entry.was_replay:
+                self._advance_calibration_state(
+                    switch_decision, pinned_calib, commit_key=commit_key, kettle_id=kettle_id, now_ts=now_ts,
+                )
 
+        active_calib_after = self._store.get_active_calibration()
         return KettleReconcileReport(
             commit_key, kettle_id, final_status, entry.was_replay, entry.curve_version, entry.revision_token,
             merged_micro.valid_count, merged_micro.empty_count, receipt.excluded_future,
@@ -184,11 +238,63 @@ class MpaReconciliationService:
             round(merged_micro.mean_pred_mpa, 6), round(merged_micro.mean_obs_mpa, 6),
             drift_spread, "APPROVE" if approved else "HOLD", tuple(gate_reasons),
             parity_audit, rack_drifts, tuple(f.to_dict() for f in screening.flags),
+            pinned_calib_version=pinned_calib.calib_version,
+            calibration_switch=self._calibration_audit_block(switch_decision, pinned_calib, active_calib_after),
         )
+
+    def _advance_calibration_state(
+        self,
+        decision: CalibrationSwitchDecision,
+        pinned_calib: GaugeCalibrationVersion,
+        *,
+        commit_key: str,
+        kettle_id: str,
+        now_ts: int,
+    ) -> None:
+        """Persist the O(1) hysteresis state and rebase the calibration when confirmed."""
+        if decision.should_switch:
+            self._store.commit_calibration_switch(
+                active_offset=decision.target_offset_rpm,
+                reference_center=pinned_calib.reference_center,
+                evidence={
+                    "trigger_commit_key": commit_key,
+                    "kettle_id": kettle_id,
+                    "reason_code": decision.reason_code,
+                    "explanation": decision.explanation,
+                    "bias_evidence": decision.evidence.to_dict(),
+                },
+                reason_salt=f"{commit_key}:{kettle_id}",
+            )
+            return
+        self._store.save_calib_switch_state(
+            CalibrationSwitchState(
+                pending_consecutive_kettles=decision.pending_consecutive_kettles,
+                pending_mean_shift_rpm=decision.pending_mean_shift_rpm,
+                last_evidence_kettle=kettle_id,
+                updated_ts=now_ts,
+            )
+        )
+
+    def _calibration_audit_block(
+        self,
+        decision: CalibrationSwitchDecision,
+        pinned_calib: GaugeCalibrationVersion,
+        active_calib_after: GaugeCalibrationVersion,
+    ) -> dict[str, object]:
+        """Build the reconciliation explanation of the system-driven calibration decision."""
+        block = decision.to_dict()
+        block["pinned_calib_version"] = pinned_calib.calib_version
+        block["pinned_offset_rpm"] = pinned_calib.active_offset
+        block["active_calib_version_after"] = active_calib_after.calib_version
+        block["active_offset_rpm_after"] = active_calib_after.active_offset
+        block["switch_applied"] = active_calib_after.calib_version != pinned_calib.calib_version
+        return block
 
     def build_reconcile_overview(self, limit: int = 20) -> ReconcileOverview:
         """Summarize recent persisted MPa reconciliation snapshots and flagged racks."""
         active = self._store.get_active_curve()
+        active_calib = self._store.get_active_calibration()
+        switch_state = self._store.get_calib_switch_state()
         stats = self._store.get_stats()
         snaps = self._store.list_recent_snapshots(limit=limit)
         flags = self._store.list_flagged_racks(limit=limit)
@@ -198,4 +304,7 @@ class MpaReconciliationService:
             active.version, active.revision_token, stats.total_curves, stats.quarantined_curves,
             len(snaps), avg_rmse, max_parity,
             tuple(s.to_dict() for s in snaps), tuple(f.to_dict() for f in flags),
+            active_calib_version=active_calib.calib_version,
+            active_calib_offset_rpm=active_calib.active_offset,
+            calib_switch_state=switch_state.to_dict(),
         )

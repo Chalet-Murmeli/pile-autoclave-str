@@ -2,7 +2,7 @@
 
 # 预应力离心管桩蒸压养护强度微批聚合与重排等价系统 (`pile_autoclave_str`)
 
-本工程面向预应力高强混凝土离心管桩（PHC）蒸压养护产线，实现多蒸压釜、多养护架微批传感器采样与试块早期抗压强度回归建模引擎。系统基于 Python 3.11 纯标准库构建，确保单桩流式、微批切分、整釜全批、乱序到达与分釜分片五种执行模式下数值归约结果一致，并通过 SQLite WAL 提供养护曲线版本锁定、幂等提交与回滚隔离。
+本工程面向预应力高强混凝土离心管桩（PHC）蒸压养护产线，实现多蒸压釜、多养护架微批传感器采样与试块早期抗压强度回归建模引擎。系统基于 Python 3.11 纯标准库构建，确保单桩流式、微批切分、整釜全批、乱序到达与分釜分片五种执行模式下数值归约结果一致，并通过 SQLite WAL 提供养护曲线与编码器标定的版本锁定、幂等提交与回滚隔离。编码器收料共模偏置由独立的迟滞换标子系统处理：单釜突跳只记录证据，连续同向漂移才由系统决定换标，且整釜钉死同一标定口径。
 
 ## 本地纯 Python 快速验证与 CLI 探测
 
@@ -24,24 +24,28 @@ PYTHONPATH=src python3 -m pile_autoclave_str.cli bench --items 600 --batches 30
 # 5. 运行并发乐观锁冲突、曲线回滚隔离与幂等重放演练
 PYTHONPATH=src python3 -m pile_autoclave_str.cli fault-replay
 
+# 5b. 运行共模偏置五模式等价、迟滞换标生命周期与多釜有界内存演练
+PYTHONPATH=src python3 -m pile_autoclave_str.cli calib-replay --kettles 12
+
 # 6. 启动本地标准库 HTTP 诊断与聚合接口服务（默认端口 18488）
 PYTHONPATH=src python3 -m pile_autoclave_str.cli serve --host 127.0.0.1 --port 18488
 ```
 
 ## 核心子系统架构
 
-系统按严格无环依赖图（DAG）划分为 8 个物理独立的业务子包，跨模块仅经由公开 `contracts` 与 `service` 契约衔接：
+系统按严格无环依赖图（DAG）划分为 9 个物理独立的业务子包，跨模块仅经由公开 `contracts` 与 `service` 契约衔接：
 
 | 子包目录 | 核心职责 |
 | --- | --- |
 | `src/pile_autoclave_str/rack_intake` | 蒸压养护架传感器微批接入、空架掩码标注、养护窗口时间截断与规范键生成 |
-| `src/pile_autoclave_str/yard_ckpt` | SQLite WAL 持久化（养护曲线版本、强度快照、提交日志、异常架位），乐观锁与回滚隔离 |
-| `src/pile_autoclave_str/slurry_norm` | 水胶比/硅灰/离心转速平移不变归一化、仪表哨兵值剥离与零方差保护 |
+| `src/pile_autoclave_str/yard_ckpt` | SQLite WAL 持久化（养护曲线版本、编码器标定版本、迟滞换标状态、强度快照、提交日志、异常架位），乐观锁与回滚隔离 |
+| `src/pile_autoclave_str/gauge_calib` | 编码器共模偏置稳健检测、整釜单标定钉版、迟滞换标策略（单突跳不换、连续同向漂移才换）与审计证据 |
+| `src/pile_autoclave_str/slurry_norm` | 水胶比/硅灰/离心转速平移不变归一化、标定偏移扣除、仪表哨兵值剥离与零方差保护 |
 | `src/pile_autoclave_str/kettle_merge` | 基于定点数整数累加与规范键指纹的多养护架分片归约器，保障五种执行模式数值一致 |
 | `src/pile_autoclave_str/cure_weights` | 微批抗压强度残差梯度累积、聚合后全局梯度范数裁剪与步长衰减调度 |
 | `src/pile_autoclave_str/steam_judge` | 蒸压饱和温压偏离检测、冷凝积水/欠养护离群架位降权与结构脱模安全闸门 |
-| `src/pile_autoclave_str/mpa_reconcile` | 蒸压釜提交前后 MPa 对账、跨架位漂移遥测、异常釜拦截与全链路编排 |
-| `src/pile_autoclave_str/pile_fuzz` | 五模式数值等价验证、并发回滚脏态重放与有界内存流式基准校验 |
+| `src/pile_autoclave_str/mpa_reconcile` | 蒸压釜提交前后 MPa 对账、跨架位漂移遥测、异常釜拦截、换标决策编排与全链路编排 |
+| `src/pile_autoclave_str/pile_fuzz` | 五模式数值等价验证、共模偏置等价验证、并发回滚脏态重放、换标生命周期与有界内存流式基准校验 |
 
 ## 领域模型与数值等价保障
 
@@ -58,10 +62,12 @@ PYTHONPATH=src python3 -m pile_autoclave_str.cli serve --host 127.0.0.1 --port 1
 | --- | --- |
 | `GET /healthz` | 服务健康状态与当前激活养护曲线版本号 |
 | `GET /routes` | 列出所有可用接口路径与说明 |
-| `POST /api/pile/kettles` | 提交蒸压釜微批样本，执行筛选、对账、闸门校验与幂等版本更新 |
+| `POST /api/pile/kettles` | 提交蒸压釜微批样本，执行筛选、对账、闸门校验、整釜标定钉版与幂等版本更新 |
 | `GET /api/pile/curves` | 查询 SQLite WAL 中全部养护曲线版本（含激活、历史与隔离状态） |
-| `POST /api/pile/rollback` | 将激活养护曲线原子回滚至指定版本并隔离异常版本 |
-| `GET /api/pile/reconcile` | 获取最近提交的蒸压釜 MPa 误差对账摘要与跨架位漂移遥测 |
+| `GET /api/pile/calibrations` | 查询全部编码器标定版本、激活偏移与迟滞换标滚动状态 |
+| `POST /api/pile/rollback` | 将激活养护曲线原子回滚至指定版本，并联动恢复其绑定标定、隔离异常版本 |
+| `POST /api/pile/calibration-rollback` | 仅回滚编码器标定至指定版本并隔离更新标定 |
+| `GET /api/pile/reconcile` | 获取最近提交的蒸压釜 MPa 误差对账摘要、换标决策说明与跨架位漂移遥测 |
 
 ## 可选容器化部署
 

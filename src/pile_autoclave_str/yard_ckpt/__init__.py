@@ -2,8 +2,11 @@
 
 from .contracts import (
     AutoclaveCurveVersion,
+    CalibrationRollbackReceipt,
+    CalibrationSwitchState,
     CheckpointStats,
     FlaggedRackRecord,
+    GaugeCalibrationVersion,
     IdempotencyConflictError,
     KettleCommitEntry,
     OptimisticLockConflict,
@@ -14,8 +17,11 @@ from .service import YardCheckpointStore
 
 __all__ = [
     "AutoclaveCurveVersion",
+    "CalibrationRollbackReceipt",
+    "CalibrationSwitchState",
     "CheckpointStats",
     "FlaggedRackRecord",
+    "GaugeCalibrationVersion",
     "IdempotencyConflictError",
     "KettleCommitEntry",
     "OptimisticLockConflict",
